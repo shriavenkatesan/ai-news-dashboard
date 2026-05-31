@@ -1,25 +1,12 @@
 # processor.py
-import json
-import os
-import re
 import time
-from pathlib import Path
 
-import httpx
-from dotenv import load_dotenv
-from groq import Groq
-
-from network import configure_tls
-
-configure_tls()
-
-load_dotenv(Path(__file__).parent / ".env")
+from llm import LLMQuotaExceeded, complete_json, configuration_hint, is_configured
 
 REQUIRED_CATEGORIES = ["World", "Malaysia", "Australia", "AI", "Tech", "Business"]
 CANDIDATES_PER_CATEGORY = 3
 TOP_PER_CATEGORY = 3
-GROQ_DELAY_SEC = 0.25
-GROQ_MODEL = "llama-3.1-8b-instant"  # lighter model — fits free-tier daily limits
+LLM_DELAY_SEC = 0.25
 MIN_SUMMARY_LEN = 80
 
 SECTION_GUIDANCE = {
@@ -30,61 +17,6 @@ SECTION_GUIDANCE = {
     "Malaysia": "News about Malaysia only.",
     "Australia": "News about Australia only.",
 }
-
-_client: Groq | None = None
-
-
-class GroqQuotaExceeded(Exception):
-    """Raised when Groq daily/token rate limit is hit — stop immediately."""
-
-
-def _get_client() -> Groq | None:
-    global _client
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        return None
-    if _client is None:
-        _client = Groq(api_key=api_key, http_client=httpx.Client(timeout=60.0))
-    return _client
-
-
-def _is_quota_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return "429" in msg or "rate_limit" in msg or "rate limit" in msg
-
-
-def _quota_message(exc: Exception) -> str:
-    text = str(exc)
-    wait = re.search(r"try again in ([\d]+m[\d.]+s)", text, re.IGNORECASE)
-    if wait:
-        return (
-            f"Groq daily token limit reached — quota resets in about {wait.group(1)}. "
-            "Wait and click Refresh Now, or upgrade your Groq plan."
-        )
-    return (
-        "Groq daily token limit reached. Wait a few minutes and click Refresh Now, "
-        "or check your usage at console.groq.com."
-    )
-
-
-def _parse_llm_json(raw: str) -> dict | None:
-    text = (raw or "").strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text).strip()
-    try:
-        item = json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if not match:
-            return None
-        try:
-            item = json.loads(match.group())
-        except json.JSONDecodeError:
-            return None
-
-    if isinstance(item, list) and item:
-        item = item[0]
-    return item if isinstance(item, dict) else None
 
 
 def _prefilter_by_category(articles: list) -> dict[str, list]:
@@ -107,10 +39,6 @@ def _prefilter_by_category(articles: list) -> dict[str, list]:
 
 
 def _summarize_one(article: dict, category: str) -> dict | None:
-    client = _get_client()
-    if client is None:
-        return None
-
     guidance = SECTION_GUIDANCE.get(category, f"{category} news")
     rss = (article.get("summary") or "").strip()
     content = rss if rss else article.get("title", "")
@@ -124,27 +52,16 @@ JSON only:
 Title: {article['title']}
 Text: {content[:700]}"""
 
-    for attempt in range(2):
-        try:
-            response = client.chat.completions.create(
-                model=GROQ_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=700,
-                temperature=0.2,
-                response_format={"type": "json_object"},
-            )
-            item = _parse_llm_json(response.choices[0].message.content)
-            headline = (item or {}).get("headline", "").strip()
-            summary = (item or {}).get("summary", "").strip()
-            if item and headline and len(summary) >= MIN_SUMMARY_LEN:
-                return item
-            print(f"    thin Groq response (attempt {attempt + 1})")
-        except Exception as exc:
-            if _is_quota_error(exc):
-                raise GroqQuotaExceeded(_quota_message(exc)) from exc
-            print(f"    Groq error (attempt {attempt + 1}): {exc}")
-        time.sleep(1.0)
+    item = complete_json(prompt)
+    if not item:
+        return None
 
+    headline = (item.get("headline") or "").strip()
+    summary = (item.get("summary") or "").strip()
+    if headline and len(summary) >= MIN_SUMMARY_LEN:
+        return item
+
+    print("    thin LLM response")
     return None
 
 
@@ -190,7 +107,7 @@ def _process_category_batch(candidates: list, category: str) -> list:
     for orig in candidates:
         print(f"    summarizing: {orig['title'][:60]}...")
         item = _summarize_one(orig, category)
-        time.sleep(GROQ_DELAY_SEC)
+        time.sleep(LLM_DELAY_SEC)
         if not item:
             continue
         built = _build_article(orig, item, category)
@@ -232,7 +149,7 @@ def _fill_shortfall(result: list, originals: list, category: str) -> list:
             break
         print(f"    backfill: {orig['title'][:60]}...")
         item = _summarize_one(orig, category)
-        time.sleep(GROQ_DELAY_SEC)
+        time.sleep(LLM_DELAY_SEC)
         if not item:
             continue
         built = _build_article(orig, item, category)
@@ -250,11 +167,11 @@ def process_articles(articles, topics="global news, Malaysia, Australia, busines
     if not articles:
         return {"articles": [], "enriched": 0, "errors": ["No articles fetched from RSS feeds."]}
 
-    if not os.getenv("GROQ_API_KEY"):
+    if not is_configured():
         return {
             "articles": [],
             "enriched": 0,
-            "errors": ["GROQ_API_KEY is not set. Add it to your .env file."],
+            "errors": [configuration_hint()],
         }
 
     print(f"\nPre-filtering {len(articles)} fetched articles...")
@@ -270,7 +187,7 @@ def process_articles(articles, topics="global news, Malaysia, Australia, busines
             if quota_error:
                 break
             result = _fill_shortfall(result, articles, cat)
-    except GroqQuotaExceeded as exc:
+    except LLMQuotaExceeded as exc:
         quota_error = str(exc)
 
     final = _finalize_top_per_category(result)
@@ -280,12 +197,10 @@ def process_articles(articles, topics="global news, Malaysia, Australia, busines
         errors.append(quota_error)
     if enriched == 0 and not quota_error:
         errors.append(
-            "Groq could not enrich any articles. Check your API key and network/SSL settings."
+            "Could not enrich any articles. Check LLM_MODEL, your API key, and network settings."
         )
     elif enriched == 0 and quota_error:
-        errors.append(
-            "No briefs were saved. The old TLDR cache was removed — refresh once Groq quota resets."
-        )
+        errors.append("No briefs were saved — refresh once your LLM quota resets.")
 
     print(f"\nDone: {enriched} enriched articles ready")
     return {"articles": final, "enriched": enriched, "errors": errors}

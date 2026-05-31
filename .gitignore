@@ -23,7 +23,7 @@ ENV/
 !.env.example
 .streamlit/secrets.toml
 
-# App runtime data (generated locally)
+# App runtime data (generated locally — never commit secrets)
 news_cache.json
 refresh_log.json
 

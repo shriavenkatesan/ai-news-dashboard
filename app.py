@@ -72,7 +72,7 @@ def _run_pipeline():
         status.update(label="Fetch failed", state="error")
         return [], ["Could not fetch any RSS feeds. Check your internet connection."]
 
-    status.write(f"Step 2/2 — Groq is writing briefs for {len(raw_articles)} articles (about 2 minutes)")
+    status.write(f"Step 2/2 — AI is writing briefs for {len(raw_articles)} articles (about 2 minutes)")
     result = process_articles(raw_articles, topics)
 
     curated = result.get("articles", [])
@@ -100,7 +100,7 @@ if articles is None and not st.session_state.get("brief_build_done"):
     else:
         st.error("Could not build your brief. See messages below.")
         st.info(
-            "If you see a Groq token limit message, wait ~10 minutes and click "
+            "If you see an LLM quota message, wait a few minutes and click "
             "**Refresh Now** in the sidebar. The old digest cache has been cleared."
         )
 
